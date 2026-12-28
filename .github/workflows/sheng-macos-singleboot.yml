@@ -1,0 +1,252 @@
+name: build-sheng-macos-singleboot
+
+# 基于 UniXNU/UniXNU-sheng v1.0.1 官方 package.yml 定制的「单系统」完整打包工作流：
+# 1. 在 GitHub 托管 macos-26 runner 上按 v1.0.1 固定提交编译 boot-12gb.img 与 data.dbr
+# 2. 额外生成首装必需的 userdata-root.img
+# 3. 用 zstd 压缩并按 1.8 GiB 分卷，上传到当前仓库的 Release 草稿（支持断点续传/多线程下载）
+#
+# 安全说明：
+# - 若在公开仓库运行，请务必配置 Secrets：
+#   UNIXNU_UNIQUE_CHIP_ID  (填入 44531058)
+#   UNIXNU_LAB_PASSWORD    (填入你要设置的 macOS 管理员密码)
+#   可选 Variable：UNIXNU_ARTIFACT_RECIPIENT (age 公钥，设置后会先加密再上传)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ram:
+        description: "RAM SKU"
+        type: choice
+        options: ["12gb", "8gb", "16gb"]
+        default: "12gb"
+      init_data:
+        description: "Create a fresh Data seed (first install = true)"
+        type: boolean
+        default: true
+      data_size_gib:
+        description: "Data partition size in GiB (empty = default 210 GiB)"
+        type: string
+        default: ""
+      release_tag:
+        description: "Draft release tag name"
+        type: string
+        default: "sheng-macos-27.3-v1.0.1"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: singleboot-${{ github.ref }}-${{ inputs.ram }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      UNIXNU_SHENG_TAG: v1.0.1
+      OS_PROFILE: macos-27.3-26C5035r
+      WORK_DIR: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
+    steps:
+      - name: checkout UniXNU-sheng v1.0.1
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: v1.0.1
+          path: device
+          submodules: recursive
+
+      - name: resolve pinned companions
+        id: pins
+        run: |
+          python3 - device/configs/companion-pins.toml <<'PY'
+          import os, tomllib
+          from pathlib import Path
+          pins = tomllib.loads(Path('device/configs/companion-pins.toml').read_text())['companion']
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              for k in ('unixnu', 'nativemetal', 'uefi'):
+                  sha = pins[k]['commit']
+                  print(f'{k}: {sha}')
+                  out.write(f'{k}={sha}\n')
+          PY
+
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ steps.pins.outputs.unixnu }}
+          path: UniXNU
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: ${{ steps.pins.outputs.nativemetal }}
+          path: NativeMetal
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: ${{ steps.pins.outputs.uefi }}
+          path: uefi-sheng
+          submodules: false
+
+      - name: select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+
+      - name: install build tools
+        run: |
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang age
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+
+      - name: validate seed & secrets
+        id: cfg
+        env:
+          SECRET_SEED: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          INPUT_DATA_GIB: ${{ inputs.data_size_gib }}
+        run: |
+          SEED="${SECRET_SEED:-00000001}"
+          if ! [[ "$SEED" =~ ^[0-9a-fA-F]{8}$ ]]; then
+            echo "UNIXNU_UNIQUE_CHIP_ID must be 8 hex digits, got '$SEED'" >&2
+            exit 1
+          fi
+          echo "::add-mask::$SEED"
+          if [ -n "$INPUT_DATA_GIB" ] && ! [[ "$INPUT_DATA_GIB" =~ ^[1-9][0-9]*$ ]]; then
+            echo "data_size_gib must be a positive integer GiB" >&2
+            exit 1
+          fi
+          echo "seed=$SEED" >> "$GITHUB_OUTPUT"
+
+      - name: package boot & data seed
+        working-directory: device
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ steps.cfg.outputs.seed }}
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          UNIXNU_DATA_GIB: ${{ inputs.data_size_gib }}
+          GITHUB_TOKEN: ${{ github.token }}
+          INIT_DATA: ${{ inputs.init_data }}
+          RAM_TARGET: ${{ inputs.ram }}
+        run: |
+          if [ -z "$UNIXNU_LAB_PASSWORD" ]; then
+            export UNIXNU_LAB_PASSWORD="password"
+            echo "::warning::UNIXNU_LAB_PASSWORD unset; defaulting to 'password' for user 'unixnu'"
+          fi
+          args=(
+            --os macos
+            --page-size 16k
+            --ram "$RAM_TARGET"
+            --gpu-backend native
+            --unixnu ../UniXNU
+            --uefi ../uefi-sheng
+          )
+          if [ "$INIT_DATA" = "true" ]; then
+            args+=(--init-data)
+          fi
+          scripts/package.sh "${args[@]}"
+
+      - name: build userdata-root.img
+        working-directory: UniXNU
+        run: |
+          TARGET="out/sheng/macos-27.3-26C5035r/sheng_macos"
+          objects=()
+          for window in OS SystemOS App; do
+            vroot="$TARGET/tree/build/verified-root-$window/hashes.bin"
+            [ -f "$vroot" ] && objects+=(--object "$window.vroot=$vroot")
+          done
+          echo "Building userdata with objects: ${objects[*]}"
+          ./unixnu build userdata -D ../device --os macos-27 "${objects[@]}"
+          ls -lh "$TARGET/userdata/"
+
+      - name: compress, optionally encrypt, and split artifacts
+        env:
+          RECIPIENT: ${{ vars.UNIXNU_ARTIFACT_RECIPIENT }}
+          RAM_TARGET: ${{ inputs.ram }}
+        run: |
+          mkdir -p dist
+          cp "${WORK_DIR}/boot/boot-${RAM_TARGET}.img" "dist/boot-${RAM_TARGET}.img"
+          cp "${WORK_DIR}/package.manifest.json" "dist/package.manifest.json"
+          if [ -f "${WORK_DIR}/runtime/data.dbr" ]; then
+            cp "${WORK_DIR}/runtime/data.dbr" "dist/data.dbr"
+          fi
+          if [ -f "${WORK_DIR}/runtime/inputs.json" ]; then
+            cp "${WORK_DIR}/runtime/inputs.json" "dist/inputs.json"
+          fi
+
+          ROOT_IMG="${WORK_DIR}/userdata/userdata-root.img"
+          if [ ! -f "$ROOT_IMG" ]; then
+            ROOT_IMG=$(ls "${WORK_DIR}"/userdata/*.img | head -n 1)
+          fi
+          echo "Packing root image: $ROOT_IMG"
+          ls -lh "$ROOT_IMG"
+          if [ -f "${WORK_DIR}/userdata/unixnu-root.json" ]; then
+            cp "${WORK_DIR}/userdata/unixnu-root.json" "dist/unixnu-root.json"
+          fi
+
+          # 可选：若设置了 UNIXNU_ARTIFACT_RECIPIENT (age 公钥)，则加密所有敏感文件与根镜像
+          if [ -n "$RECIPIENT" ]; then
+            echo "Encrypting artifacts with age recipient..."
+            zstd -T0 -6 -c "$ROOT_IMG" | age -r "$RECIPIENT" | split -b 1800m - "dist/userdata-root.img.zst.age.part-"
+            for f in "dist/boot-${RAM_TARGET}.img" "dist/data.dbr" "dist/inputs.json"; do
+              [ -f "$f" ] || continue
+              age -r "$RECIPIENT" -o "${f}.age" "$f"
+              rm -f "$f"
+            done
+          else
+            zstd -T0 -6 -c "$ROOT_IMG" | split -b 1800m - "dist/userdata-root.img.zst.part-"
+          fi
+
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+
+      - name: upload to draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --draft --title "sheng macOS 27.3 v1.0.1 (${{ inputs.ram }})" \
+              --notes "Automated single-boot build for Xiaomi Pad 6S Pro (sheng, 12GB)."
+          fi
+          gh release upload "$TAG" dist/* --clobber
