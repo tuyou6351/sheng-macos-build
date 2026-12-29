@@ -1,7 +1,7 @@
 name: build-sheng-macos-singleboot
 
-# 基于 UniXNU/UniXNU-sheng v1.0.2 官方 package.yml 定制的「单系统」完整打包工作流：
-# 1. 在 GitHub 托管 macos-26 runner 上按 v1.0.2（修复了 v1.0.1 的 sheng_display_standby_mmio_ready 链接报错）
+# 基于 UniXNU/UniXNU-sheng v1.1.0 官方 package.yml 定制的「单系统」完整打包工作流：
+# 1. 在 GitHub 托管 macos-26 runner 上按 v1.1.0（最新正式版，含原生 Touch ID / DPU 9.0 多层直出 / GMEM 加速，已验证 macOS 16K CI 打包）
 #    固定提交编译 boot-12gb.img 与 data.dbr
 # 2. 额外生成首装必需的 userdata-root.img
 # 3. 用 zstd 压缩并按 1.8 GiB 分卷，上传到当前仓库的 Release 草稿（支持断点续传/多线程下载）
@@ -31,7 +31,7 @@ on:
       release_tag:
         description: "Draft release tag name"
         type: string
-        default: "sheng-macos-27.3-v1.0.2"
+        default: "sheng-macos-27.3-v1.1.0"
 
 permissions:
   contents: write
@@ -46,15 +46,15 @@ jobs:
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
-      UNIXNU_SHENG_TAG: v1.0.2
+      UNIXNU_SHENG_TAG: v1.1.0
       OS_PROFILE: macos-27.3-26C5035r
       WORK_DIR: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
     steps:
-      - name: checkout UniXNU-sheng v1.0.2
+      - name: checkout UniXNU-sheng v1.1.0
         uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU-sheng
-          ref: v1.0.2
+          ref: v1.1.0
           path: device
           submodules: recursive
 
@@ -261,7 +261,7 @@ jobs:
           TAG: ${{ inputs.release_tag }}
         run: |
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --draft --title "sheng macOS 27.3 v1.0.2 (${{ inputs.ram }})" \
+            gh release create "$TAG" --draft --title "sheng macOS 27.3 v1.1.0 (${{ inputs.ram }})" \
               --notes "Automated single-boot build for Xiaomi Pad 6S Pro (sheng, 12GB)."
           fi
           gh release upload "$TAG" dist/* --clobber
