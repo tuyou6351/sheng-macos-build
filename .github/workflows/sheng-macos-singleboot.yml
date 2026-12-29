@@ -255,16 +255,15 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           ls -lh
 
-             - name: upload to draft release
-     env:
-       GH_TOKEN: ${{ github.token }}
-       REPO: ${{ github.repository }}
-       SHA: ${{ github.sha }}
-       TAG: ${{ inputs.release_tag }}
-     run: |
-       if ! gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
-         gh release create "$TAG" -R "$REPO" --target "$SHA" --draft --title "sheng macOS 27.3 v1.1.0 (${{ inputs.ram }})" \
-           --notes "Automated single-boot build for Xiaomi Pad 6S Pro (sheng, 12GB)."
-       fi
-       gh release upload "$TAG" dist/* -R "$REPO" --clobber
-     
+      - name: upload to draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          if ! gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "$REPO" --target "$SHA" --draft --title "sheng macOS 27.3 v1.1.0 (${{ inputs.ram }})" \
+              --notes "Automated single-boot build for Xiaomi Pad 6S Pro (sheng, 12GB)."
+          fi
+          gh release upload "$TAG" dist/* -R "$REPO" --clobber
