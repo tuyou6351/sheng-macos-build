@@ -1,0 +1,211 @@
+name: build-sheng-macos-512g-boot
+
+# 针对小米平板 6S Pro 12GB + 512GB（sheng）的「满血 450 GiB (≈483 GB)」精简打包工作流：
+# - 平板 userdata 里的 SHNGROOT v2 系统根卷（16.4 GiB）已就绪且无需重刷！
+# - 仅需重新生成配套的 boot-12gb.img 与 450 GiB data.dbr（总体积约 90 MB，上传为 Artifact）
+# - 自动修补 device/board.toml：
+#     1. last_lba: 64007162 -> 128584698（匹配 512GB 实机 GPT userdata 末尾扇区）
+#     2. data_gib: 210 -> 450（macOS 中显示约 483.2 GB，预留 >11 GiB 安全余量）
+#     3. timeout:  1 -> 3（菜单倒计时 3 秒，方便切换选项）
+# - 注意：首次启动新 boot-12gb.img 时必须选 Initialize macOS Data and boot 初始化新 Data 卷！
+
+on:
+  workflow_dispatch:
+    inputs:
+      ram:
+        description: "RAM SKU"
+        type: choice
+        options: ["12gb", "8gb", "16gb"]
+        default: "12gb"
+      data_size_gib:
+        description: "Data partition size in GiB (512GB tablet safe max ~450)"
+        type: string
+        default: "450"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: boot512g-${{ github.ref }}-${{ inputs.ram }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 180
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      OS_PROFILE: macos-27.3-26C5035r
+      WORK_DIR: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
+    steps:
+      - name: checkout UniXNU-sheng v1.1.0
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: v1.1.0
+          path: device
+          submodules: recursive
+
+      - name: patch board.toml for 512GB userdata (450 GiB Data)
+        env:
+          DATA_GIB: ${{ inputs.data_size_gib }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          gib = int(os.environ['DATA_GIB'])
+          if not 10 <= gib <= 460:
+              raise SystemExit(f'Invalid data_size_gib={gib}; expected 10..460 for 512GB sheng')
+
+          p = Path('device/board.toml')
+          text = p.read_text(encoding='utf-8')
+
+          # 1. Update userdata last_lba from 256GB (64007162) to actual 512GB (128584698)
+          text, n1 = re.subn(r'("last_lba"\s*=\s*)64007162\b', r'\g<1>128584698', text)
+          assert n1 == 1, f'Expected 1 last_lba replacement, got {n1}'
+
+          # 2. Update macOS data_gib from 210 to requested gib
+          text, n2 = re.subn(r'("data_gib"\s*=\s*)210\b', rf'\g<1>{gib}', text)
+          assert n2 == 1, f'Expected 1 data_gib replacement, got {n2}'
+
+          # 3. Bump macOS boot menu timeout from 1s to 3s for easier selection
+          text, n3 = re.subn(r'("timeout"\s*=\s*)1\b', r'\g<1>3', text)
+          assert n3 == 1, f'Expected 1 timeout replacement, got {n3}'
+
+          p.write_text(text, encoding='utf-8')
+          print(f'Patched board.toml successfully: last_lba=128584698, data_gib={gib}, timeout=3')
+          for i, line in enumerate(text.splitlines(), 1):
+              if any(k in line for k in ('"last_lba"', '"data_gib"', '"timeout"')):
+                  print(f'  L{i}: {line}')
+          PY
+
+      - name: resolve pinned companions
+        id: pins
+        run: |
+          python3 - device/configs/companion-pins.toml <<'PY'
+          import os, tomllib
+          from pathlib import Path
+          pins = tomllib.loads(Path('device/configs/companion-pins.toml').read_text())['companion']
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              for k in ('unixnu', 'nativemetal', 'uefi'):
+                  sha = pins[k]['commit']
+                  print(f'{k}: {sha}')
+                  out.write(f'{k}={sha}\n')
+          PY
+
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ steps.pins.outputs.unixnu }}
+          path: UniXNU
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: ${{ steps.pins.outputs.nativemetal }}
+          path: NativeMetal
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: ${{ steps.pins.outputs.uefi }}
+          path: uefi-sheng
+          submodules: false
+
+      - name: select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+
+      - name: install build tools
+        run: |
+          brew install --formula dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+
+      - name: validate seed & secrets
+        id: cfg
+        env:
+          SECRET_SEED: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          SEED="${SECRET_SEED:-00000001}"
+          if ! [[ "$SEED" =~ ^[0-9a-fA-F]{8}$ ]]; then
+            echo "UNIXNU_UNIQUE_CHIP_ID must be 8 hex digits, got '$SEED'" >&2
+            exit 1
+          fi
+          echo "::add-mask::$SEED"
+          echo "seed=$SEED" >> "$GITHUB_OUTPUT"
+
+      - name: package boot & 450GiB data seed
+        working-directory: device
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ steps.cfg.outputs.seed }}
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          UNIXNU_DATA_GIB: ${{ inputs.data_size_gib }}
+          GITHUB_TOKEN: ${{ github.token }}
+          RAM_TARGET: ${{ inputs.ram }}
+        run: |
+          if [ -z "$UNIXNU_LAB_PASSWORD" ]; then
+            export UNIXNU_LAB_PASSWORD="password"
+            echo "::warning::UNIXNU_LAB_PASSWORD unset; defaulting to 'password' for user 'unixnu'"
+          fi
+          scripts/package.sh \
+            --os macos \
+            --page-size 16k \
+            --ram "$RAM_TARGET" \
+            --gpu-backend native \
+            --unixnu ../UniXNU \
+            --uefi ../uefi-sheng \
+            --init-data
+
+      - name: upload 512GB boot & seed artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-and-seed-512g-${{ inputs.ram }}-v1.1.0
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            ${{ env.WORK_DIR }}/boot/boot-${{ inputs.ram }}.img
+            ${{ env.WORK_DIR }}/package.manifest.json
+            ${{ env.WORK_DIR }}/runtime/data.dbr
+            ${{ env.WORK_DIR }}/runtime/inputs.json
